@@ -1,0 +1,3 @@
+# Local plugin caches (written at runtime by get-agy-usage)
+.cache/
+*.log

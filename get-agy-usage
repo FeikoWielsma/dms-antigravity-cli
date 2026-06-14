@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# get-agy-usage — fetch Google Antigravity (agy) 5-hour / weekly usage limits.
+#
+# Mirrors get-claude-usage: prints KEY=value lines consumed by the DMS widget.
+# Data source: the same Cloud Code "Models & Quota" backend the agy CLI uses.
+#   POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary
+#   - auth: OAuth access token from the OS keyring (service "gemini", account "antigravity")
+#   - the endpoint is gated by User-Agent: it requires "antigravity/cli/<ver> ...",
+#     a generic UA returns HTTP 403.
+#
+# Requires: jq, curl, secret-tool (libsecret).
+set -eu
+
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agy-usage"
+mkdir -p "$CACHE_DIR"
+TOKEN_CACHE="$CACHE_DIR/token.json"       # refreshed access token (we never touch the keyring)
+PROJECT_CACHE="$CACHE_DIR/project.txt"    # cloudaicompanionProject id
+PLAN_CACHE="$CACHE_DIR/plan.txt"          # subscription/tier display name
+QUOTA_CACHE="$CACHE_DIR/quota.json"       # last good quota summary + cached_at
+QUOTA_TTL=120                             # seconds
+GOOGLE_ACCOUNTS="$HOME/.gemini/google_accounts.json"
+
+API_BASE="https://daily-cloudcode-pa.googleapis.com/v1internal"
+OAUTH_URL="https://oauth2.googleapis.com/token"
+# OAuth client of the Antigravity CLI. The client id is public; the matching
+# "secret" is a non-confidential installed-app secret that ships inside the agy
+# binary. We deliberately do NOT vendor it here — it is read from the installed
+# binary at refresh time (see agy_client_secrets), so no credential lives in this
+# repo. (When the agy daemon is running it keeps the keyring token fresh and no
+# refresh is needed at all.)
+CLIENT_ID="1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+SECRET_CACHE="$CACHE_DIR/client_secret.txt"
+
+# Print candidate client secrets: cached working one first, else those embedded
+# in the agy binary. Uses grep -a so binutils `strings` is not required.
+agy_client_secrets() {
+    if [ -s "$SECRET_CACHE" ]; then
+        cat "$SECRET_CACHE"
+        return 0
+    fi
+    local bin
+    bin=$(command -v agy 2>/dev/null) || return 0
+    grep -aoE 'GOCSPX-[A-Za-z0-9_-]{28}' "$bin" 2>/dev/null | sort -u
+}
+
+AGY_VERSION=$(agy --version 2>/dev/null | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+[ -z "$AGY_VERSION" ] && AGY_VERSION="1.0.8"
+UA="antigravity/cli/${AGY_VERSION} linux/amd64"
+
+emit_logged_out() {
+    echo "LOGGED_IN=false"
+    echo "CLI_VERSION=${AGY_VERSION}"
+    echo "GROUPS="
+    exit 0
+}
+
+now() { date +%s; }
+
+# Returns an ISO-8601 / epoch-ms / epoch-s expiry as epoch seconds (0 if unknown).
+expiry_to_epoch() {
+    local v="$1"
+    [ -z "$v" ] || [ "$v" = "null" ] && { echo 0; return; }
+    case "$v" in
+        ''|*[!0-9]*)  # not purely numeric -> treat as ISO date
+            date -d "$v" +%s 2>/dev/null || echo 0 ;;
+        *)
+            # numeric: ms if it's huge, else seconds
+            if [ "${#v}" -ge 13 ]; then echo $(( v / 1000 )); else echo "$v"; fi ;;
+    esac
+}
+
+# --- 1. Resolve an access token --------------------------------------------
+KEYRING_JSON=""
+if command -v secret-tool >/dev/null 2>&1; then
+    KEYRING_JSON=$(secret-tool lookup service gemini username antigravity 2>/dev/null || true)
+fi
+[ -z "$KEYRING_JSON" ] && emit_logged_out
+
+ACCESS_TOKEN=$(printf '%s' "$KEYRING_JSON" | jq -r '.token.access_token // empty' 2>/dev/null || true)
+REFRESH_TOKEN=$(printf '%s' "$KEYRING_JSON" | jq -r '.token.refresh_token // empty' 2>/dev/null || true)
+EXPIRY_RAW=$(printf '%s' "$KEYRING_JSON" | jq -r '.token.expiry // empty' 2>/dev/null || true)
+ACCOUNT=$(printf '%s' "$KEYRING_JSON" | jq -r '.account // .email // empty' 2>/dev/null || true)
+# The keyring blob has no email; fall back to the active Google account.
+[ -z "$ACCOUNT" ] && [ -f "$GOOGLE_ACCOUNTS" ] && \
+    ACCOUNT=$(jq -r '.active // empty' "$GOOGLE_ACCOUNTS" 2>/dev/null || true)
+EXPIRY_EPOCH=$(expiry_to_epoch "$EXPIRY_RAW")
+
+token_valid() {
+    # $1 epoch expiry; valid if >60s in the future
+    [ "$1" -gt "$(( $(now) + 60 ))" ] 2>/dev/null
+}
+
+refresh_token() {
+    [ -z "$REFRESH_TOKEN" ] && return 1
+    local secret resp at ein
+    for secret in $(agy_client_secrets); do
+        resp=$(curl -s --max-time 15 "$OAUTH_URL" \
+            --data-urlencode "client_id=$CLIENT_ID" \
+            --data-urlencode "client_secret=$secret" \
+            --data-urlencode "refresh_token=$REFRESH_TOKEN" \
+            --data-urlencode "grant_type=refresh_token" 2>/dev/null) || continue
+        at=$(printf '%s' "$resp" | jq -r '.access_token // empty' 2>/dev/null || true)
+        [ -z "$at" ] && continue
+        ein=$(printf '%s' "$resp" | jq -r '.expires_in // 3600' 2>/dev/null || echo 3600)
+        ACCESS_TOKEN="$at"
+        EXPIRY_EPOCH=$(( $(now) + ein ))
+        # remember the working secret + token so subsequent polls are cheap
+        printf '%s' "$secret" > "$SECRET_CACHE" 2>/dev/null || true
+        jq -n --arg t "$at" --argjson e "$EXPIRY_EPOCH" '{access_token:$t, expiry:$e}' > "$TOKEN_CACHE" 2>/dev/null || true
+        return 0
+    done
+    return 1
+}
+
+if ! token_valid "$EXPIRY_EPOCH"; then
+    # keyring token stale -> try our own refreshed-token cache first
+    if [ -f "$TOKEN_CACHE" ]; then
+        c_at=$(jq -r '.access_token // empty' "$TOKEN_CACHE" 2>/dev/null || true)
+        c_ex=$(jq -r '.expiry // 0' "$TOKEN_CACHE" 2>/dev/null || echo 0)
+        if [ -n "$c_at" ] && token_valid "$c_ex"; then
+            ACCESS_TOKEN="$c_at"; EXPIRY_EPOCH="$c_ex"
+        fi
+    fi
+fi
+if ! token_valid "$EXPIRY_EPOCH"; then
+    refresh_token || true
+fi
+[ -z "$ACCESS_TOKEN" ] && emit_logged_out
+
+auth_curl() {
+    curl -s --max-time 12 \
+        -H "Authorization: Bearer $ACCESS_TOKEN" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json" \
+        -H "User-Agent: $UA" \
+        "$@"
+}
+
+# --- 2. Resolve the cloudaicompanion project (needed by the quota call) -----
+PROJECT=""
+[ -f "$PROJECT_CACHE" ] && PROJECT=$(cat "$PROJECT_CACHE" 2>/dev/null || true)
+PLAN=""
+LCA=""
+if [ -z "$PROJECT" ]; then
+    LCA=$(auth_curl -X POST "$API_BASE:loadCodeAssist" \
+        --data '{"metadata":{"ideType":"ANTIGRAVITY"}}' 2>/dev/null || true)
+    PROJECT=$(printf '%s' "$LCA" | jq -r '.cloudaicompanionProject // empty' 2>/dev/null || true)
+    [ -n "$PROJECT" ] && printf '%s' "$PROJECT" > "$PROJECT_CACHE"
+fi
+
+# --- 3. Fetch the quota summary (with short-lived cache) --------------------
+QUOTA=""
+if [ -f "$QUOTA_CACHE" ]; then
+    cached_at=$(jq -r '.cached_at // 0' "$QUOTA_CACHE" 2>/dev/null || echo 0)
+    if [ "$(( $(now) - cached_at ))" -lt "$QUOTA_TTL" ]; then
+        QUOTA=$(jq -c '.data // empty' "$QUOTA_CACHE" 2>/dev/null || true)
+    fi
+fi
+if [ -z "$QUOTA" ] && [ -n "$PROJECT" ]; then
+    resp=$(auth_curl -X POST "$API_BASE:retrieveUserQuotaSummary" \
+        --data "$(jq -n --arg p "$PROJECT" '{project:$p}')" 2>/dev/null || true)
+    if printf '%s' "$resp" | jq -e '.groups' >/dev/null 2>&1; then
+        QUOTA=$(printf '%s' "$resp" | jq -c '.')
+        jq -n --argjson d "$QUOTA" --argjson t "$(now)" '{cached_at:$t, data:$d}' > "$QUOTA_CACHE" 2>/dev/null || true
+    elif [ -f "$QUOTA_CACHE" ]; then
+        QUOTA=$(jq -c '.data // empty' "$QUOTA_CACHE" 2>/dev/null || true)  # fall back to last good
+    fi
+fi
+[ -z "$QUOTA" ] && emit_logged_out
+
+# Plan name (best effort) from loadCodeAssist if we happened to fetch it; else cached.
+if [ -n "$LCA" ]; then
+    PLAN=$(printf '%s' "$LCA" | jq -r '(.paidTier.name // .currentTier.name) // empty' 2>/dev/null || true)
+    [ -n "$PLAN" ] && printf '%s' "$PLAN" > "$PLAN_CACHE"
+fi
+[ -z "$PLAN" ] && [ -f "$PLAN_CACHE" ] && PLAN=$(cat "$PLAN_CACHE" 2>/dev/null || true)
+
+# --- 4. Emit KEY=value -----------------------------------------------------
+echo "LOGGED_IN=true"
+echo "CLI_VERSION=${AGY_VERSION}"
+[ -n "$ACCOUNT" ] && echo "ACCOUNT=${ACCOUNT}"
+[ -n "$PLAN" ] && echo "PLAN=${PLAN}"
+echo "UPDATED=$(now)"
+
+# Ordered list of bucket ids, then one block of fields per bucket.
+printf '%s' "$QUOTA" | jq -r '[.groups[].buckets[].bucketId] | join(",")' \
+    | sed 's/^/GROUPS=/'
+
+printf '%s' "$QUOTA" | jq -r '
+    .groups[] as $g
+    | $g.buckets[]
+    | "BUCKET_\(.bucketId)_GROUP=\($g.displayName // "")",
+      "BUCKET_\(.bucketId)_GROUP_DESC=\(($g.description // "") | gsub("=";"-"))",
+      "BUCKET_\(.bucketId)_LABEL=\(.displayName // "")",
+      "BUCKET_\(.bucketId)_WINDOW=\(.window // "")",
+      "BUCKET_\(.bucketId)_REMAINING=\(.remainingFraction // 1)",
+      "BUCKET_\(.bucketId)_RESET=\(.resetTime // "")",
+      "BUCKET_\(.bucketId)_DESC=\((.description // "") | gsub("=";"-"))"
+'
