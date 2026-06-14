@@ -21,6 +21,7 @@ PluginComponent {
     property int refreshInterval: (pluginData.refreshInterval || 2) * 60000
     property bool showIcon: pluginData.showIcon !== false       // default on
     property bool useAccentColor: pluginData.useAccentColor === true  // default off (brand blue)
+    readonly property color brandColor: "#4285F4"               // Antigravity blue
 
     // Account/session state
     property bool loggedIn: false
@@ -230,10 +231,10 @@ PluginComponent {
                 smooth: true
                 asynchronous: true
                 visible: root.showIcon
-                layer.enabled: root.useAccentColor
+                layer.enabled: true
                 layer.effect: MultiEffect {
                     colorization: 1.0
-                    colorizationColor: Theme.primary
+                    colorizationColor: root.useAccentColor ? Theme.primary : root.brandColor
                 }
             }
 
@@ -288,10 +289,10 @@ PluginComponent {
                 smooth: true
                 asynchronous: true
                 visible: root.showIcon
-                layer.enabled: root.useAccentColor
+                layer.enabled: true
                 layer.effect: MultiEffect {
                     colorization: 1.0
-                    colorizationColor: Theme.primary
+                    colorizationColor: root.useAccentColor ? Theme.primary : root.brandColor
                 }
             }
 
