@@ -6,6 +6,7 @@ import qs.Common
 import qs.Services
 import qs.Widgets
 import qs.Modules.Plugins
+import qs.DCommon.Widgets
 import "translations.js" as Tr
 
 PluginComponent {
@@ -368,7 +369,7 @@ PluginComponent {
                         width: parent.width - Theme.spacingM * 2
                         spacing: Theme.spacingS
 
-                        DankIcon {
+                        DIcon {
                             name: root.isLoading ? "hourglass_empty" : "account_circle_off"
                             size: 28
                             color: Theme.surfaceVariantText
