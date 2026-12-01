@@ -3,6 +3,7 @@
   "name": "Antigravity Usage",
   "description": "Monitor your Google Antigravity (agy) usage with the shared 5-hour and weekly limits for the Gemini and Claude/GPT model groups",
   "version": "1.0.0",
+  "requires_dms": ">=2.0.0",
   "author": "Feiko Wielsma",
   "icon": "rocket_launch",
   "type": "widget",
